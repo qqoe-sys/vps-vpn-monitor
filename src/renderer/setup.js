@@ -2,7 +2,11 @@
 // Мастер добавления сервера и окна администрирования (лимит, удаление, повторное подключение).
 // Использует esc, $, servers, ui, showLinks и другие функции из app.js.
 
-const wizard = { running: false, mode: 'single', entry: 0, steps: [], error: null, incomplete: false, keys: null, sni: null, replaceId: null, subs: null };
+const wizard = { running: false, mode: 'single', entry: 0, steps: [], error: null, incomplete: false, keys: null, sni: null, replaceId: null, subs: null, changeIpId: null, ips: null, pickedIp: null, changedTo: null };
+
+// Сброс общего состояния мастера перед новым запуском (режимы replaceId/changeIpId задаёт вызывающий).
+// Функция, а не объект: у каждого запуска свой массив steps.
+const cleanRun = () => ({ steps: [], error: null, incomplete: false, keys: null, sni: null, subs: null, changedTo: null });
 
 const value = (form, name) => form.elements[name].value.trim();
 
@@ -49,7 +53,35 @@ function replaceForm() {
   </form>`;
 }
 
+// Форма смены IP входа: адреса с интерфейсов сервера радиокнопками.
+// wizard.ips: null — ещё читаем, { error } — не прочиталось, { addrs, back } — список
+// (back — старый IP, если переезд не завершён: тогда в списке только он).
+function changeIpForm() {
+  const s = servers.get(wizard.changeIpId);
+  const name = s?.name ?? wizard.changeIpId;
+  const ips = wizard.ips;
+  if (!ips) return `<p class="note">${t('chip.loadingAddrs')}</p>`;
+  if (ips.error) {
+    return `<p class="key-msg error">${escMsg(t('chip.addrsFailed', { err: ips.error }))}</p>
+      <p class="setup-actions"><button class="btn" data-ips-reload>${t('chip.retry')}</button></p>`;
+  }
+  const intro = ips.back
+    ? t('chip.backIntro', { name })
+    : t('chip.intro', { name, old: s?.host ?? '' });
+  const label = (a) => (ips.back ? t('chip.backToOld', { old: a }) : a);
+  const list = ips.addrs.length
+    ? ips.addrs.map((a) => `<label class="sni-row"><input type="radio" name="newip" value="${esc(a)}" ${a === wizard.pickedIp ? 'checked' : ''}> ${esc(label(a))}</label>`).join('')
+    : `<p class="empty">${t('chip.noAddrs')}</p>`;
+  // Кнопка неактивна, пока адрес не выбран.
+  return `<form id="changeip-form">
+    <p class="note">${esc(intro)}</p>
+    <fieldset class="setup-box"><legend>${t('chip.pickAddr')}</legend>${list}</fieldset>
+    <button class="btn setup-start" ${wizard.pickedIp ? '' : 'disabled'}>${t('chip.start')}</button>
+  </form>`;
+}
+
 function setupForm() {
+  if (wizard.changeIpId) return changeIpForm();
   if (wizard.replaceId) return replaceForm();
   const two = wizard.mode !== 'single';
   const both = wizard.mode === 'both';
@@ -105,16 +137,26 @@ const STEP_ICON = { run: '…', ok: '✓', fail: '✕', undo: '↩', 'undo-faile
 function setupProgress() {
   const steps = wizard.steps.map((s) => `<li class="step ${s.state}"><span>${STEP_ICON[s.state] ?? ''}</span> ${escMsg(s.title)}${s.detail ? `<small>${escMsg(s.detail)}</small>` : ''}</li>`).join('');
   const sni = wizard.sni ? `<div class="setup-box"><b>${esc(t('setup.sniPick', { host: wizard.sni.host }))}</b>
-    ${wizard.sni.list.length ? wizard.sni.list.map((x, i) => `<label class="sni-row"><input type="radio" name="sni" value="${esc(x.domain)}" ${i === 0 ? 'checked' : ''}> ${esc(x.domain)} <small>${esc(t('setup.ms', { ms: x.ms }))}</small></label>`).join('') : `<p class="empty">${t('setup.sniNone')}</p>`}
+    ${wizard.sni.list.length ? wizard.sni.list.map((x, i) => `<label class="sni-row"><input type="radio" name="sni" value="${esc(x.domain)}" ${i === 0 ? 'checked' : ''}> ${esc(x.domain)} <small>${esc(t('setup.ms', { ms: x.ms }))}</small>${x.sameNet ? ` <span class="sni-near">${esc(t('chip.sameNet'))}</span>` : ''}</label>`).join('') : `<p class="empty">${t('setup.sniNone')}</p>`}
     <label class="sni-row">${t('setup.sniCustom')} <input id="sni-custom" autocomplete="off"></label>
     <button class="btn" data-sni-confirm>${t('setup.continue')}</button></div>` : '';
   return `<ul class="steps">${steps}</ul>${sni}`;
 }
 
+// Результат смены IP: ключей не показываем — это те же ключи, ссылки с новым адресом даёт вкладка «Ключи и трафик».
+function changeIpResult(subsNote) {
+  const title = t(wizard.changedTo.back ? 'chip.doneBack' : 'chip.done', { ip: wizard.changedTo.ip });
+  return `<p class="status ok">✓ ${esc(title)}</p>${subsNote}
+    <p class="note">${t('chip.keysTabNote')}</p>
+    <p class="note">${t('chip.sshAliasNote')}</p>
+    <p class="setup-actions"><button class="btn" data-setup-reset>${t('common.done')}</button></p>`;
+}
+
 function setupResult() {
   if (wizard.error) return `<p class="key-msg error">${escMsg(t('setup.stopped', { err: wizard.error }))}</p>`;
-  if (!wizard.keys) return '';
   const subsNote = wizard.subs?.message ? `<p class="key-msg subs-note ${wizard.subs.error ? 'error' : ''}">${escMsg(wizard.subs.message)}</p>` : '';
+  if (wizard.changedTo) return changeIpResult(subsNote);
+  if (!wizard.keys) return '';
   const title = `✓ ${t(wizard.replaceId ? 'setup.replaced' : 'setup.added')}`;
   return `<p class="status ok">${title}</p>${subsNote}
     ${wizard.keys.length ? `<table><tbody>${wizard.keys.map((k, i) => `<tr><td>${esc(k.server)}</td><td>${esc(k.name)}</td><td class="key-actions"><button class="btn" data-setup-key="${i}">${t('setup.linksQr')}</button></td></tr>`).join('')}</tbody></table>` : ''}
@@ -122,8 +164,10 @@ function setupResult() {
 }
 
 function renderSetup() {
-  const form = wizard.steps.length && (wizard.running || wizard.keys) ? '' : setupForm();
-  $('setup').innerHTML = `<h2>${t(wizard.replaceId ? 'ov.replaceEntry' : 'setup.title')}</h2>${form}${setupProgress()}${setupResult()}`;
+  const finished = wizard.running || wizard.keys || wizard.changedTo;
+  const form = wizard.steps.length && finished ? '' : setupForm();
+  const title = wizard.changeIpId ? 'ov.changeIp' : wizard.replaceId ? 'ov.replaceEntry' : 'setup.title';
+  $('setup').innerHTML = `<h2>${t(title)}</h2>${form}${setupProgress()}${setupResult()}`;
 }
 
 document.addEventListener('change', async (e) => {
@@ -132,6 +176,12 @@ document.addEventListener('change', async (e) => {
     renderSetup();
   }
   if (e.target.name === 'entry') wizard.entry = Number(e.target.value);
+  if (e.target.name === 'newip' && e.target.form?.id === 'changeip-form') {
+    wizard.pickedIp = e.target.value;
+    // Без перерисовки: только включаем кнопку.
+    const start = e.target.form.querySelector('.setup-start');
+    if (start) start.disabled = false;
+  }
   if (e.target.id === 'fp-select') {
     const { server, name, title } = e.target.dataset;
     const fp = e.target.value;
@@ -150,7 +200,7 @@ async function submitReplace(form) {
     // Галочка появляется, только если прошлая попытка остановилась на «установка не завершена».
     cleanIncomplete: Boolean(form.elements.clean?.checked),
   };
-  Object.assign(wizard, { running: true, steps: [], error: null, incomplete: false, keys: null, sni: null, subs: null });
+  Object.assign(wizard, cleanRun(), { running: true });
   form.reset(); // пароль не остаётся в поле
   renderSetup();
   try {
@@ -172,17 +222,77 @@ async function submitReplace(form) {
 // «Заменить вход» на карточке: открываем мастер в режиме replace.
 function startReplace(oldId) {
   if (wizard.running) return;
-  Object.assign(wizard, { replaceId: oldId, steps: [], error: null, incomplete: false, keys: null, sni: null, subs: null });
+  Object.assign(wizard, cleanRun(), { replaceId: oldId, changeIpId: null });
   setView('setup');
 }
 
-// Кнопка меню «Добавить сервер» выводит из режима замены (пока мастер не занят).
+// Читаем адреса с интерфейсов сервера (в переходном режиме main отвечает сразу, без сервера).
+async function loadLocalIps() {
+  const id = wizard.changeIpId;
+  wizard.ips = null;
+  if (ui.view === 'setup') renderSetup();
+  let ips;
+  try {
+    const res = await window.api.localIps(id);
+    ips = { addrs: Array.isArray(res?.addrs) ? res.addrs : [], back: res?.back ?? null };
+  } catch (err) {
+    ips = { error: cleanError(err) };
+  }
+  if (wizard.changeIpId !== id) return; // пока читали, мастер переключили на другое
+  wizard.ips = ips;
+  // Выбранный адрес остаётся выбранным, только если он ещё в списке; единственный — выбираем сразу.
+  const addrs = ips.addrs ?? [];
+  if (!addrs.includes(wizard.pickedIp)) wizard.pickedIp = addrs.length === 1 ? addrs[0] : null;
+  if (ui.view === 'setup') renderSetup();
+}
+
+// «Сменить IP» на карточке: мастер в режиме changeIp.
+function startChangeIp(id) {
+  if (wizard.running) return;
+  Object.assign(wizard, cleanRun(), { changeIpId: id, replaceId: null, ips: null, pickedIp: null });
+  setView('setup');
+  loadLocalIps();
+}
+
+// Смена IP: тот же прогресс и выбор SNI, что у мастеров.
+async function submitChangeIp() {
+  const id = wizard.changeIpId;
+  const newHost = wizard.pickedIp;
+  if (!newHost) return;
+  const back = Boolean(wizard.ips?.back) && wizard.ips.back === newHost;
+  Object.assign(wizard, cleanRun(), { running: true });
+  renderSetup();
+  try {
+    const result = await window.api.changeIp(id, newHost);
+    if (result.ok) {
+      wizard.changedTo = { ip: newHost, back };
+      wizard.subs = result.subs ?? null;
+    } else wizard.error = result.cancelled ? t('common.cancelled') : result.error;
+  } catch (err) {
+    wizard.error = cleanError(err);
+  }
+  wizard.running = false;
+  wizard.sni = null;
+  // После ошибки форма показывается снова: перечитываем адреса (сервер мог измениться).
+  if (!wizard.changedTo) loadLocalIps();
+  else if (ui.view === 'setup') renderSetup();
+}
+
+// Кнопка меню «Добавить сервер» выводит из режимов замены и смены IP (пока мастер не занят).
 // capture: срабатываем раньше общего обработчика кликов из app.js.
 document.addEventListener('click', (e) => {
-  if (e.target.closest('[data-view="setup"]') && !wizard.running && !wizard.keys) wizard.replaceId = null;
+  if (e.target.closest('[data-view="setup"]') && !wizard.running && !wizard.keys && !wizard.changedTo) {
+    wizard.replaceId = null;
+    wizard.changeIpId = null;
+  }
 }, true);
 
 document.addEventListener('submit', async (e) => {
+  if (e.target.id === 'changeip-form') {
+    e.preventDefault();
+    if (!wizard.running) submitChangeIp();
+    return;
+  }
   if (e.target.id === 'replace-form') {
     e.preventDefault();
     if (!wizard.running) submitReplace(e.target);
@@ -192,7 +302,7 @@ document.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (wizard.running) return;
   const plan = buildPlan(e.target);
-  Object.assign(wizard, { running: true, steps: [], error: null, incomplete: false, keys: null, sni: null });
+  Object.assign(wizard, cleanRun(), { running: true });
   e.target.reset(); // пароль не остаётся в поле
   renderSetup();
   try {
@@ -309,9 +419,33 @@ async function handleServerAdminClick(d) {
     const id = d.confirmRemove;
     const typed = $('remove-name').value;
     const backup = Boolean($('remove-backup')?.checked);
-    guarded(id, () => window.api.removeSettings(id, typed, backup), t('remove.done'));
+    try {
+      const result = await window.api.removeSettings(id, typed, backup);
+      // exitNote — на выходе не удалось убрать правила адресов после переезда: показываем как ошибку.
+      const note = result.exitNote ? ` ${t('remove.exitNote', { note: result.exitNote })}` : '';
+      setActionMessage(id, result.cancelled ? '' : `${t('remove.done')}${note}`, Boolean(result.exitNote));
+    } catch (err) {
+      setActionMessage(id, cleanError(err), true);
+    }
   }
   if (d.replaceEntry) startReplace(d.replaceEntry);
+  if (d.changeIp) startChangeIp(d.changeIp);
+  if ('ipsReload' in d) loadLocalIps();
+  if (d.finishMove && !actionBusy.has(d.finishMove)) {
+    // Подтверждение (с числом подключений к старому IP) спрашивает main окном Windows.
+    const id = d.finishMove;
+    actionBusy.add(id);
+    actionMessages.set(id, { text: t('ov.finishMovePending') });
+    if (ui.view === 'overview') renderOverview();
+    try {
+      const result = await window.api.finishIpMove(id);
+      actionBusy.delete(id);
+      setActionMessage(id, result.cancelled ? '' : result.message);
+    } catch (err) {
+      actionBusy.delete(id);
+      setActionMessage(id, cleanError(err), true);
+    }
+  }
   if (d.closeExit) {
     // Подтверждение спрашивает main (окно Windows), второе окно здесь не нужно.
     const id = d.closeExit;
@@ -375,7 +509,7 @@ async function handleServerAdminClick(d) {
     showLinks(t('keys.keyTitle', { name: k.name }), k.links);
   }
   if ('setupReset' in d) {
-    Object.assign(wizard, { steps: [], error: null, incomplete: false, keys: null, sni: null, replaceId: null, subs: null });
+    Object.assign(wizard, cleanRun(), { replaceId: null, changeIpId: null, ips: null, pickedIp: null });
     renderSetup();
   }
 }

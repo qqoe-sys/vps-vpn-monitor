@@ -22,6 +22,10 @@ contextBridge.exposeInMainWorld('api', {
   replaceEntry: (oldId, form) => ipcRenderer.invoke('provision:replace', oldId, form),
   closeExitAccess: (oldId) => ipcRenderer.invoke('server:close-exit-access', oldId),
   undoReplace: (oldId) => ipcRenderer.invoke('server:undo-replace', oldId),
+  // Смена IP входа: адреса на интерфейсах сервера, сам мастер и «Завершить переезд».
+  localIps: (id) => ipcRenderer.invoke('server:local-ips', id),
+  changeIp: (id, newHost) => ipcRenderer.invoke('provision:change-ip', id, newHost),
+  finishIpMove: (id) => ipcRenderer.invoke('server:finish-ip-move', id),
   onProvisionProgress: (fn) => subscribe('provision:progress', fn),
   onProvisionChooseSni: (fn) => subscribe('provision:choose-sni', fn),
   removeSettings: (id, typedName, backup) => ipcRenderer.invoke('server:remove-settings', id, typedName, backup),

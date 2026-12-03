@@ -210,6 +210,7 @@ td.key-actions .btn { padding: 2px 8px; margin-left: 4px; font-size: 12px; }
 .step.undo span, .step.run span { color: var(--muted); }
 .sni-row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
 .sni-row small { color: var(--muted); }
+.sni-near { font-size: 11px; padding: 1px 6px; border: 1px solid var(--good); border-radius: 9px; color: var(--good); }
 
 .tip {
   position: fixed;

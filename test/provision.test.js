@@ -150,6 +150,17 @@ test('SNI: отсев и сортировка', () => {
   assert.equal(rankSni(Array.from({ length: 9 }, (_, i) => ({ domain: `d${i}`, ms: i, ...ok }))).length, 5);
 });
 
+test('SNI: настоящие соседи (sameNet) идут первыми, поле сохраняется', () => {
+  const ok = { tls13: true, h2: true, x25519: true, redirect: false };
+  const list = rankSni([
+    { domain: 'github.com', ms: 2, sameNet: false, ...ok },
+    { domain: 'neighbour.example', ms: 40, sameNet: true, ...ok },
+    { domain: 'near.example', ms: 10, sameNet: true, ...ok },
+  ]);
+  assert.deepEqual(list.map((x) => x.domain), ['near.example', 'neighbour.example', 'github.com']);
+  assert.deepEqual(list.map((x) => x.sameNet), [true, true, false]);
+});
+
 // --- Движок ---
 
 test('движок: сбой откатывает сделанное в обратном порядке', async () => {

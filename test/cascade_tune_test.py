@@ -198,5 +198,157 @@ class Describe(unittest.TestCase):
         self.assertIn('old-mask.example.com', text)
 
 
+class SourceAddress(unittest.TestCase):
+    SRC = '203.0.113.7'
+
+    def test_set_source_link_and_direct(self):
+        cfg, changes = tune.set_source(entry_cfg(), self.SRC)
+        by_tag = {o['tag']: o for o in cfg['outbounds']}
+        self.assertEqual(by_tag['to-germany']['sendThrough'], self.SRC)
+        self.assertEqual(by_tag['direct']['sendThrough'], self.SRC)
+        self.assertEqual(len(changes), 2)
+
+    def test_set_source_skips_blackhole_and_api(self):
+        cfg = entry_cfg()
+        cfg['outbounds'] += [{'tag': 'block', 'protocol': 'blackhole'}, {'tag': 'api', 'protocol': 'freedom'}]
+        new, _ = tune.set_source(cfg, self.SRC)
+        by_tag = {o['tag']: o for o in new['outbounds']}
+        self.assertNotIn('sendThrough', by_tag['block'])
+        self.assertNotIn('sendThrough', by_tag['api'])
+
+    def test_set_source_no_direct(self):
+        cfg = entry_cfg()
+        cfg['outbounds'] = [o for o in cfg['outbounds'] if o['tag'] != 'direct']
+        new, changes = tune.set_source(cfg, self.SRC)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(new['outbounds'][0]['sendThrough'], self.SRC)
+
+    def test_set_source_idempotent(self):
+        cfg, _ = tune.set_source(entry_cfg(), self.SRC)
+        _, changes = tune.set_source(cfg, self.SRC)
+        self.assertEqual(changes, [])
+
+    def test_set_source_rejects_bad_ip(self):
+        with self.assertRaises(ValueError):
+            tune.set_source(entry_cfg(), 'evil; rm -rf /')
+
+    def test_public_ipv4_filter(self):
+        got = tune.public_ipv4(['127.0.0.1', '10.0.0.2', '192.0.2.35', '100.64.1.1', '192.0.2.101',
+                                '172.16.5.1', '172.32.0.1', '192.168.1.5', '169.254.1.1'])
+        self.assertEqual(got, ['192.0.2.35', '192.0.2.101', '172.32.0.1'])
+
+    def test_apply_without_sni_keeps_names(self):
+        cfg, changes = tune.entry_changes(entry_cfg(), EXIT_IP, None, self.SRC)
+        self.assertTrue(all('sendThrough' in c for c in changes))
+        self.assertEqual(cfg['inbounds'], entry_cfg()['inbounds'])
+        self.assertEqual(cfg['outbounds'][0]['settings'], entry_cfg()['outbounds'][0]['settings'])
+
+    def test_entry_changes_with_sni_and_source(self):
+        cfg, changes = tune.entry_changes(entry_cfg(), EXIT_IP, 'new-mask.example.net', self.SRC)
+        self.assertTrue(any('dest' in c for c in changes))
+        self.assertTrue(any('sendThrough' in c for c in changes))
+
+    def test_from_source(self):
+        text = 'ESTAB 0 0 203.0.113.7:51234 198.51.100.20:443\n'
+        self.assertTrue(tune.from_source(text, self.SRC))
+        self.assertFalse(tune.from_source('ESTAB 0 0 192.0.2.101:51234 198.51.100.20:443\n', self.SRC))
+        # без колонки состояния (ss с фильтром state) тоже
+        self.assertTrue(tune.from_source('0 0 203.0.113.7:51234 198.51.100.20:443\n', self.SRC))
+        self.assertFalse(tune.from_source('', self.SRC))
+
+    def test_count_conns(self):
+        text = ('0 0 192.0.2.101:443 1.2.3.4:5555\n'
+                '0 0 192.0.2.101:8443 1.2.3.5:6666\n'
+                '0 0 192.0.2.101:22 1.2.3.6:7777\n'
+                '0 0 192.0.2.35:443 1.2.3.7:8888\n')
+        self.assertEqual(tune.count_conns(text, '192.0.2.101', [443, 8443]), 2)
+
+    def test_mapped_addresses(self):
+        # Go слушает dual-stack: ss показывает IPv4 как [::ffff:a.b.c.d]
+        text = ('ESTAB 0 0 [::ffff:192.0.2.101]:443 [::ffff:1.2.3.4]:5555\n'
+                '0 0 [::ffff:192.0.2.101]:8443 [::ffff:1.2.3.5]:6666\n'
+                '0 0 [::ffff:192.0.2.101]:22 [::ffff:1.2.3.6]:7777\n')
+        self.assertEqual(tune.count_conns(text, '192.0.2.101', [443, 8443]), 2)
+        self.assertTrue(tune.from_source('0 0 [::ffff:203.0.113.7]:51234 [::ffff:198.51.100.20]:443\n', self.SRC))
+
+    def test_new_from_source(self):
+        old = '0 0 192.0.2.101:40000 198.51.100.20:443\n'
+        during = old + '0 0 203.0.113.7:51234 198.51.100.20:443\n'
+        self.assertTrue(tune.new_from_source(old, during, self.SRC))
+        # чужое старое соединение с нужного адреса — не наше
+        old2 = '0 0 203.0.113.7:40000 198.51.100.20:443\n'
+        self.assertFalse(tune.new_from_source(old2, old2, self.SRC))
+        # новое соединение, но с другого адреса
+        self.assertFalse(tune.new_from_source(old, old + '0 0 192.0.2.101:40001 198.51.100.20:443\n', self.SRC))
+
+    def test_check_ip_and_port(self):
+        for bad in (123, None, 'host.example', '1.2.3'):
+            with self.assertRaises(ValueError):
+                tune.check_ip(bad)
+        tune.check_ip('203.0.113.7')
+        for bad in (0, 65536, '443', True, None):
+            with self.assertRaises(ValueError):
+                tune.check_port(bad)
+        tune.check_port(443)
+
+    def test_describe_link_port(self):
+        self.assertEqual(tune.describe(entry_cfg(), EXIT_IP)['link']['port'], 443)
+
+
+class Proc:
+    def __init__(self, rc):
+        self.returncode, self.stdout, self.stderr = rc, '', ''
+
+
+class Deadman(unittest.TestCase):
+    def test_decision(self):
+        # is-active: 0 — таймер ещё работает; 3 — inactive; 4 — юнит не найден
+        self.assertFalse(tune.deadman_stopped(0))
+        self.assertTrue(tune.deadman_stopped(3))
+        self.assertTrue(tune.deadman_stopped(4))
+
+    def run_with(self, stop_rc, active_rc):
+        calls = []
+
+        def fake(*cmd, **_kw):
+            calls.append(cmd)
+            if cmd[:2] == ('systemctl', 'stop'):
+                return Proc(stop_rc)
+            if cmd[:2] == ('systemctl', 'is-active'):
+                return Proc(active_rc)
+            return Proc(0)
+        old = tune.run
+        tune.run = fake
+        try:
+            tune.stop_deadman()
+        finally:
+            tune.run = old
+        return calls
+
+    def test_not_loaded_is_success(self):
+        # Таймера нет (повтор без apply): stop даёт 5, но is-active 3 — снимать нечего, это успех.
+        self.run_with(5, 3)
+
+    def test_still_active_fails(self):
+        with self.assertRaises(RuntimeError) as e:
+            self.run_with(0, 0)
+        self.assertIn('guard_stop_failed', str(e.exception))
+
+
+class SocksReply(unittest.TestCase):
+    def test_reply_codes(self):
+        ok = bytes([5, 0, 0, 1, 1, 1, 1, 1, 0, 80])
+        self.assertTrue(tune.socks_reply_ok(ok))
+        # 5 — соединение отклонено, 4 — хост недоступен
+        self.assertFalse(tune.socks_reply_ok(bytes([5, 5]) + ok[2:]))
+        self.assertFalse(tune.socks_reply_ok(bytes([5, 4]) + ok[2:]))
+        self.assertFalse(tune.socks_reply_ok(ok[:4]))  # короткий ответ (обрыв)
+        self.assertFalse(tune.socks_reply_ok(b''))
+
+    def test_hold_returns_none_when_nobody_listens(self):
+        # Порт 1 на 127.0.0.1 никто не слушает: ошибка сокета ловится, трассировки нет.
+        self.assertIsNone(tune.socks_hold(1, '192.0.2.1', 443))
+
+
 if __name__ == '__main__':
     unittest.main()

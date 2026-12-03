@@ -22,6 +22,7 @@ monitors servers and per-key traffic, and when the entry server becomes unreacha
 - [Installation](#installation)
 - [Quick start](#quick-start)
 - [How entry replacement works](#how-entry-replacement-works)
+- [Changing the entry IP](#changing-the-entry-ip)
 - [What the app does on the server](#what-the-app-does-on-the-server)
 - [Where data is stored on the PC](#where-data-is-stored-on-the-pc)
 - [Security](#security)
@@ -67,7 +68,8 @@ with the **same keys (UUIDs) and names**, and connects it to the **same exit**:
 **Server setup** (by IP and root password; the password is not stored)
 - Modes: single server, "entry → exit" cascade, or both.
 - Installs Xray from official releases, UFW, fail2ban; VLESS + Reality inbounds over **XHTTP** and **Vision**.
-- Automatic choice of the Reality masking site (SNI): candidates are checked for TLS 1.3, HTTP/2, X25519 and speed.
+- Automatic choice of the Reality masking site (SNI): candidates are checked for TLS 1.3, HTTP/2, X25519 and speed;
+  real neighbours are found by probing port 443 on every address of the server's /24 (some hosting providers may treat this as scanning).
 - A separate SSH key per server; every change is recorded in a manifest, so it can be rolled back
   or removed completely with "Remove settings".
 
@@ -139,7 +141,7 @@ use the Vision keys for them.
    [Releases](https://github.com/qqoe-sys/vps-vpn-monitor/releases) page.
 2. Compare the checksum with the one in the release (PowerShell):
    ```powershell
-   Get-FileHash .\VPS-VPN-Monitor-Setup-0.2.1.exe -Algorithm SHA256
+   Get-FileHash .\VPS-VPN-Monitor-Setup-0.3.0.exe -Algorithm SHA256
    ```
 3. Run the installer. It is not code-signed, so SmartScreen shows
    "Windows protected your PC" → **More info** → **Run anyway**.
@@ -175,6 +177,33 @@ Entry server card → **"Replace entry"** → IP and root password of the **new*
 
 Users with subscriptions do nothing. Users with plain keys (no subscription) only get a new server
 address in the link — the app shows the new links and QR codes.
+
+## Changing the entry IP
+
+Sometimes the hosting provider gives the entry a **second IP** (for example, the old one stopped working well
+for clients). No new server is needed: entry card → **"Change IP"**. The wizard:
+
+1. Reads the IPv4 addresses on the server interfaces and lets you pick the new one (service addresses and
+   the current one are hidden). An empty list means the provider has not configured the new address yet.
+2. Checks that the internet is reachable from the new address and picks an SNI among the new address's
+   neighbours. To do so the server probes port 443 on every address of its /24 — some hosting providers may
+   treat this as scanning.
+3. Opens the link port on the exit for the new address (under a safety timer), checks that the exit is now
+   reachable from the new address, makes the entry's Xray go out from the new address (`sendThrough`) and
+   puts the new SNI first — old names stay.
+4. Checks the "entry → exit → internet" path, trusts the server key for the new address and tests a login
+   via it. If any of this fails, everything is rolled back. Then republishes the subscription if it points
+   to this entry.
+
+The entry is then in **transitional mode**: the old IP (e.g. 203.0.113.10) still accepts clients with old keys,
+the new one (e.g. 203.0.113.20) is already in links and the subscription. When everyone has moved —
+**"Finish move"**: the app shows the number of connections to the old address, removes the old SNI names and
+closes exit access for the old IP. Until the move is finished, the wizard only offers **"Return to the old IP"**,
+and "Replace entry" is unavailable.
+
+Limitations: entry only (not the exit); the new IPv4 must already be on the server interface — the app does not
+configure the network (netplan, routes) and does not remove the old address. SSH aliases on the PC are not
+changed either.
 
 ## What the app does on the server
 
@@ -258,6 +287,7 @@ Code comments are in Russian (the author's language); pull requests that transla
 - Designed for **clean** servers: if Xray is already installed, the wizard refuses to set it up;
   other services may conflict on ports (the wizard checks that the required ports are free).
 - Cascade setup and entry replacement have been tested on a small number of the author's servers.
+- "Change IP" changes only the entry IP on the same server; the new address must already be on the interface.
 - No automatic app updates — watch the releases.
 
 ## Disclaimer

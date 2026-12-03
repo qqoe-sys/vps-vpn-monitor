@@ -134,7 +134,9 @@ function serverDetail(s) {
       <button class="btn danger" data-remove-settings="${esc(s.id)}" ${busy}>${t('ov.removeSettings')}</button>
       ${s.managed && !s.noAccess ? `<button class="btn danger" data-remove-key="${esc(s.id)}" ${busy}>${t('ov.removeKey')}</button>` : ''}
       ${s.noAccess ? `<button class="btn" data-reconnect="${esc(s.id)}">${t('ov.reconnect')}</button>` : ''}
-      ${s.exitHost && !s.replacedBy ? `<button class="btn" data-replace-entry="${esc(s.id)}" ${busy}>${t('ov.replaceEntry')}</button>` : ''}
+      ${s.exitHost && !s.replacedBy && !s.ipMove ? `<button class="btn" data-replace-entry="${esc(s.id)}" ${busy}>${t('ov.replaceEntry')}</button>` : ''}
+      ${s.exitHost && !s.replacedBy ? `<button class="btn" data-change-ip="${esc(s.id)}" ${busy}>${t('ov.changeIp')}</button>` : ''}
+      ${s.ipMove ? `<button class="btn" data-finish-move="${esc(s.id)}" ${busy}>${t('ov.finishMove')}</button>` : ''}
       ${s.replacedBy ? `<button class="btn" data-close-exit="${esc(s.id)}" ${busy}>${t('ov.closeExit')}</button>
       <button class="btn" data-undo-replace="${esc(s.id)}" ${busy}>${t('ov.undoReplace')}</button>
       <button class="btn danger" data-forget="${esc(s.id)}" ${busy}>${t('ov.forget')}</button>` : ''}
@@ -170,7 +172,7 @@ function serverRow(s) {
     ? `<div class="row-problems"><ul class="problems">${s.health.problems.map((p) => `<li>${esc(p.text)}</li>`).join('')}</ul></div>` : '';
   return `<button class="row" data-toggle="${esc(s.id)}" aria-expanded="${open}">
       <span class="chev">▸</span>
-      <span><span class="row-name">${esc(s.name)} ${statusBadge(s.health.level)}</span><span class="row-role">${esc(roleText(s))}</span>${s.replacedBy ? `<span class="row-replaced">${esc(t('ov.replacedBy', { name: servers.get(s.replacedBy)?.name ?? s.replacedBy }))}</span>` : ''}${limitLine(s)}</span>
+      <span><span class="row-name">${esc(s.name)} ${statusBadge(s.health.level)}</span><span class="row-role">${esc(roleText(s))}</span>${s.replacedBy ? `<span class="row-replaced">${esc(t('ov.replacedBy', { name: servers.get(s.replacedBy)?.name ?? s.replacedBy }))}</span>` : ''}${s.ipMove ? `<span class="row-replaced">${esc(t('ov.ipMoveLine', { old: s.ipMove.oldHost }))}</span>` : ''}${limitLine(s)}</span>
       ${meter('CPU', m.cpu, snap ? t('ov.cpuDetail', { cores: snap.cores, load: snap.load.join(' ') }) : '')}
       ${meter(t('ov.mem'), m.mem, snap ? t('ov.ofTotal', { used: formatBytes(snap.mem.total - snap.mem.available), total: formatBytes(snap.mem.total) }) : '')}
       ${meter(t('ov.disk'), m.disk, snap ? t('ov.ofTotal', { used: formatBytes(snap.disk?.used), total: formatBytes(m.diskTotal) }) : '')}
@@ -223,7 +225,7 @@ function renderOverview() {
     ${g.entries.map(serverRow).join('')}${g.exit ? serverRow(g.exit) : ''}
   </section>`);
   const singles = singleServers().map((s) => `<section class="group">
-    <div class="group-head"><span class="group-title">${esc(s.name)}</span>${vpnBadge({ entry: s })}</div>
+    <div class="group-head"><span class="group-title">${esc(s.name)}</span>${vpnBadge({ entries: [s] })}</div>
     ${serverRow(s)}
   </section>`);
   $('overview').innerHTML = `<h2>${t('nav.overview')}</h2>${[...cascades, ...singles].join('') || `<p class="empty">${t('ov.empty')}</p>`}`;

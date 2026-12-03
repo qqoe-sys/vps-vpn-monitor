@@ -1,5 +1,6 @@
 'use strict';
 const i18n = require('../i18n');
+const { isIpv4 } = require('./provision/validate');
 // Собирает shell-скрипт, который приложение запускает на сервере при каждом опросе.
 // Скрипт только ЧИТАЕТ состояние. Каждая секция начинается с маркера "@@имя",
 // чтобы парсер мог разрезать общий вывод на части.
@@ -15,6 +16,10 @@ function buildScript(server, { slow = false } = {}) {
   }
   if (server.exitHost && !HOST_RE.test(server.exitHost)) {
     throw new Error(i18n.t('val.badExitHost', { host: server.exitHost }));
+  }
+  // bindSource: host попадает в python-строку, поэтому только строгий IPv4
+  if (server.bindSource && !isIpv4(server.host)) {
+    throw new Error(i18n.t('val.badIp', { host: server.host }));
   }
   if (server.statsPort !== null && !Number.isInteger(server.statsPort)) {
     throw new Error(i18n.t('val.badStatsPort', { port: server.statsPort }));
@@ -51,11 +56,26 @@ function buildScript(server, { slow = false } = {}) {
   if (slow && server.exitHost) {
     // Раз в минуту проверяем, открывается ли TCP с входного сервера на выходной.
     // С ПК это не проверить: выход пускает на 443 только свои входы.
-    lines.push(
-      "echo '@@link'",
-      's=$(date +%s%N)',
-      `if timeout 4 bash -c '</dev/tcp/${server.exitHost}/443' 2>/dev/null; then e=$(date +%s%N); echo ok $(( (e-s)/1000000 )); else echo fail; fi`,
-    );
+    // После смены IP Xray шлёт трафик звена с нового адреса (sendThrough), а адрес
+    // по умолчанию в системе остаётся старым — тогда привязываем сокет к host.
+    // Одинарные кавычки внутри python, двойные снаружи: адреса уже проверены.
+    // Время с привязкой меряет сам python и только вокруг connect: запуск интерпретатора
+    // (десятки мс) в задержку звена не попадает. Вывод тот же: «ok <мс>» или «fail».
+    if (server.bindSource) {
+      const py = 'import socket,time;s=socket.socket();s.settimeout(3.5);'
+        + `s.bind(('${server.host}',0));t=time.monotonic();s.connect(('${server.exitHost}',443));`
+        + "print('ok',round((time.monotonic()-t)*1000))";
+      lines.push(
+        "echo '@@link'",
+        `timeout 4 python3 -c "${py}" 2>/dev/null || echo fail`,
+      );
+    } else {
+      lines.push(
+        "echo '@@link'",
+        's=$(date +%s%N)',
+        `if timeout 4 bash -c '</dev/tcp/${server.exitHost}/443' 2>/dev/null; then e=$(date +%s%N); echo ok $(( (e-s)/1000000 )); else echo fail; fi`,
+      );
+    }
   }
   return lines.join('\n') + '\n';
 }

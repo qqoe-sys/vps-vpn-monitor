@@ -14,14 +14,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const P = require('../provision/steps');
 const { isIpv4 } = require('../provision/validate');
+const { exitAllowStep, releaseExitGuard } = require('../exit-access');
 const { buildReplacementConfig, usedInbounds, validateInventory } = require('./entry-config');
 
 const SERVER_ROOT = path.join(__dirname, '../../../server');
 const readScript = (rel) => fs.readFileSync(path.join(SERVER_ROOT, rel), 'utf8');
-const EXIT_GUARD_SECONDS = 600;
-// Защитный таймер у каждого правила свой (IP + порт): таймер другого запуска мы никогда не остановим,
-// а по живому таймеру узнаём «своё» правило, оставшееся от прошлой неудачной попытки.
-const guardUnit = (ip, port) => `vpsmon-exit-guard-${ip.replace(/\./g, '-')}-${port}`;
 
 // Адреса и ключ проверяем ДО первого шага: они попадают в команды shell и в сравнение IP в probe.
 function checkPlan(plan) {
@@ -76,8 +73,6 @@ function buildReplaceSteps(plan) {
   const t = { ...plan.target, role: 'entry', ports };
   const exit = { ...plan.exit };
   const targets = [t];
-  const rule = (port) => `allow from ${t.host} to any port ${port} proto tcp`;
-  const guard = (port) => guardUnit(t.host, port);
   // Для команд на выходе: живое соединение или новое по ключу приложения.
   const onExit = async (ctx) => {
     if (!exit.transport) exit.transport = await ctx.connect(exit, { keyPath: exit.keyPath });
@@ -162,60 +157,7 @@ function buildReplaceSteps(plan) {
     P.stepCollector(targets, record),
     // Связь с выходом здесь не проверяем: выход пустит новый вход только на шаге exit-allow.
     P.stepVerify(targets),
-    {
-      id: 'exit-allow',
-      title: i18n.t('step.exitAccess'),
-      undoOnFail: true,
-      run: async (ctx) => {
-        const x = await onExit(ctx);
-        const r = rule(ctx.link.port);
-        const g = guard(ctx.link.port);
-        // Только чтение: есть ли правило и взведён ли защитный таймер ИМЕННО этого правила.
-        const out = await P.sh(x, `# step:exit-check
-ufw show added
-echo "@@guard=$(systemctl is-active ${g}.timer 2>/dev/null || true)"`);
-        const lines = out.split('\n').map((l) => l.trim());
-        if (lines.includes(`ufw ${r}`)) {
-          // Правило с живым таймером — наше, от прошлой попытки, чей откат не дошёл: не добавляем
-          // и не перевзводим, но finish снимет таймер, а откат уберёт правило.
-          // Без таймера правило постоянное (чужое): не трогаем ни сейчас, ни при откате.
-          if (lines.includes('@@guard=active')) ctx.exitRuleAdded = true;
-          return;
-        }
-        // С этого момента правило может появиться: откат должен его убрать.
-        ctx.exitRuleAdded = true;
-        // Защитный таймер ставится ДО правила и удаляет только его (никогда не ufw disable).
-        await P.sh(x, `# step:exit-allow
-set -e
-systemctl stop ${g}.timer 2>/dev/null || true
-systemctl reset-failed ${g}.service ${g}.timer 2>/dev/null || true
-systemd-run --on-active=${EXIT_GUARD_SECONDS} --unit=${g} /usr/sbin/ufw delete ${r}
-ufw ${r}
-`);
-      },
-      undo: async (ctx) => {
-        if (!ctx.exitRuleAdded) return;
-        const r = rule(ctx.link.port);
-        const g = guard(ctx.link.port);
-        // Скрипт можно безопасно повторить: правило удаляется, только если оно есть.
-        // Сначала правило, потом таймер: если связь оборвётся посередине, живой таймер
-        // всё равно уберёт правило — постоянного правила без защиты не останется.
-        // Не удалось удалить — выходим, не трогая таймер: он остаётся последней страховкой.
-        const undo = `# step:exit-undo
-if ufw show added | grep -qxF 'ufw ${r}'; then ufw delete ${r} || exit 1; fi
-systemctl stop ${g}.timer 2>/dev/null || true
-systemctl reset-failed ${g}.service ${g}.timer 2>/dev/null || true
-`;
-        try {
-          await P.sh(await onExit(ctx), undo);
-        } catch {
-          // Старое соединение могло оборваться — подключаемся заново по ключу и повторяем.
-          closeQuietly(exit);
-          await P.sh(await onExit(ctx), undo);
-        }
-        ctx.exitRuleAdded = false;
-      },
-    },
+    exitAllowStep({ host: t.host, getPort: (ctx) => ctx.link.port, onExit }),
     {
       id: 'probe',
       title: i18n.t('step.probe'),
@@ -233,17 +175,9 @@ systemctl reset-failed ${g}.service ${g}.timer 2>/dev/null || true
       id: 'finish',
       title: i18n.t('step.finish'),
       run: async (ctx) => {
-        if (ctx.exitRuleAdded) {
+        if (ctx.exitRules?.[t.host]) {
           // Снимаем таймер выхода и убеждаемся, что правило на месте (таймер мог успеть сработать).
-          const x = await onExit(ctx);
-          const r = rule(ctx.link.port);
-          const g = guard(ctx.link.port);
-          await P.sh(x, `# step:exit-release
-systemctl stop ${g}.timer 2>/dev/null || true
-systemctl reset-failed ${g}.service ${g}.timer 2>/dev/null || true
-! systemctl is-active --quiet ${g}.timer || { echo '@E:guard_stop_failed'; exit 1; }
-ufw show added | grep -qxF 'ufw ${r}' || { echo '@E:exit_rule_gone'; exit 1; }
-`);
+          await releaseExitGuard(P.sh, await onExit(ctx), t.host, ctx.link.port);
         }
         await P.sh(t, `python3 ${P.MANIFEST} status complete`);
         ctx.result = { server: record() };

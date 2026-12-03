@@ -270,6 +270,16 @@ test('скрипт: отклоняет опасные значения, связ
   assert.ok(!buildScript(SERVER).includes('@@link'));
   assert.ok(buildScript(SERVER, { slow: true }).includes('/dev/tcp/1.2.3.4/443'));
   assert.ok(!buildScript(SERVER).includes('-reset'));
+  // bindSource: проверка звена идёт с адреса host (после смены IP)
+  const bound = buildScript({ ...SERVER, bindSource: true, host: '203.0.113.35', exitHost: '198.51.100.20' }, { slow: true });
+  assert.ok(bound.includes("bind(('203.0.113.35'") && bound.includes('198.51.100.20'));
+  assert.ok(!bound.includes('/dev/tcp/'));
+  // Время меряет python только вокруг connect (без запуска интерпретатора); вывод «ok <мс>» / «fail».
+  assert.ok(bound.includes('t=time.monotonic();s.connect(') && bound.includes("print('ok',"));
+  assert.ok(!bound.includes('date +%s%N'), 'время запуска python не считается');
+  assert.ok(bound.includes('timeout 4 python3') && bound.includes('|| echo fail'));
+  assert.ok(buildScript(SERVER, { slow: true }).includes('echo ok $(( (e-s)/1000000 ))'), 'без привязки — как раньше');
+  assert.throws(() => buildScript({ ...SERVER, bindSource: true, host: "1.1.1.1';id" }, { slow: true }));
 });
 
 test('монитор: одновременные опросы идут по очереди', async () => {
@@ -298,7 +308,8 @@ test('монитор: одновременные опросы идут по оч
 
 test('перезапуск Xray: команда отвязана от сессии, ждём active, падение сообщается', async () => {
   const { restartXray, rebootServer } = require('../src/core/server-actions');
-  const timing = { firstCheckMs: 1, retryMs: 1, deadlineMs: 30 };
+  // Срок с запасом: таймеры Windows шагают по ~15 мс, 30 мс не хватало на 5 опросов (тест падал от загрузки ПК).
+  const timing = { firstCheckMs: 1, retryMs: 1, deadlineMs: 1000 };
   const commands = [];
   const replies = [null, 'activating\n', 'active\n0\n', 'active\n0\n', 'active\n0\n'];
   const fakeConnect = (next) => async () => ({
@@ -350,4 +361,122 @@ test('монитор: один сбой не offline, два — offline, зат
   await m.pollOnce(4000);
   assert.equal(m.state.connection, 'online');
   assert.equal(connects, 3);
+});
+
+test('смена IP входа: переходный режим', () => {
+  const { canChangeIp, applyIpMove, finishIpMove } = require('../src/core/app-config');
+  const base = {
+    servers: [
+      { id: 'in', name: 'Вход', host: '203.0.113.10', exitHost: '198.51.100.5' },
+      { id: 'out', name: 'Выход', host: '198.51.100.5' },
+      { id: 'old', name: 'Старый', host: '203.0.113.20', exitHost: '198.51.100.5', replacedBy: 'in' },
+    ],
+  };
+  const frozen = JSON.stringify(base);
+  assert.deepStrictEqual(canChangeIp(base, 'in', '203.0.113.11'), { back: false });
+  const moved = applyIpMove(base, 'in', { newHost: '203.0.113.11', sni: 'example.com', at: 123 });
+  assert.strictEqual(JSON.stringify(base), frozen); // исходный конфиг не тронут
+  const s = moved.servers.find((x) => x.id === 'in');
+  assert.strictEqual(s.host, '203.0.113.11');
+  assert.strictEqual(s.bindSource, true);
+  assert.deepStrictEqual(s.ipMove, { oldHost: '203.0.113.10', at: 123, sni: 'example.com' });
+
+  // отказы
+  assert.throws(() => canChangeIp(base, 'zzz', '203.0.113.11'));
+  assert.throws(() => canChangeIp(base, 'out', '203.0.113.11')); // выход
+  assert.throws(() => canChangeIp(base, 'old', '203.0.113.11')); // заменён
+  assert.throws(() => canChangeIp(base, 'in', 'not-ip'));
+  assert.throws(() => canChangeIp(base, 'in', '203.0.113.10')); // тот же
+  assert.throws(() => canChangeIp(base, 'in', '198.51.100.5')); // занят
+  assert.throws(() => finishIpMove(base, 'in')); // нет переезда
+
+  // в переходном режиме: третий адрес нельзя, возврат на старый можно
+  assert.throws(() => canChangeIp(moved, 'in', '203.0.113.12'));
+  assert.deepStrictEqual(canChangeIp(moved, 'in', '203.0.113.10'), { back: true });
+  const back = applyIpMove(moved, 'in', { newHost: '203.0.113.10', sni: 'example.com', at: 456 });
+  const b = back.servers.find((x) => x.id === 'in');
+  assert.strictEqual(b.host, '203.0.113.10');
+  assert.strictEqual('ipMove' in b, false);
+
+  // завершение
+  const done = finishIpMove(moved, 'in');
+  const d = done.servers.find((x) => x.id === 'in');
+  assert.strictEqual('ipMove' in d, false);
+  assert.strictEqual(d.host, '203.0.113.11');
+  assert.strictEqual(JSON.stringify(moved).includes('ipMove'), true); // moved не тронут
+});
+
+test('доверие ключам хоста для нового IP: без дублей, только известные типы', () => {
+  const { trustLinesFor } = require('../src/core/host-trust');
+  const ed = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==';
+  const ec = 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=';
+  const rsa = 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB';
+  const existing = `203.0.113.9 ${ed}\n198.51.100.1 ${ec}\n`;
+  const lines = trustLinesFor('203.0.113.9', [
+    ed, // уже есть в файле
+    ec, // есть, но для другого адреса — нужна новая строка
+    rsa,
+    rsa, // повтор во входе
+    'ssh-dss AAAAB3NzaC1kc3M=', // устаревший тип
+    'ssh-ed25519 не-base64!', // мусор
+    'rsa-sha2-512', // без ключа
+    '',
+    42,
+  ], existing);
+  assert.deepStrictEqual(lines, [`203.0.113.9 ${ec}`, `203.0.113.9 ${rsa}`]);
+  // Пустой файл и строки с CRLF/комментарием тоже понимаем.
+  assert.deepStrictEqual(trustLinesFor('203.0.113.9', [`${ed} root@host`], `203.0.113.9 ${ed} x\r\n`), []);
+  assert.deepStrictEqual(trustLinesFor('203.0.113.9', [ed], ''), [`203.0.113.9 ${ed}`]);
+  // Адрес попадает в файл доверия: только IPv4.
+  assert.throws(() => trustLinesFor('bad host', [ed], ''));
+  assert.deepStrictEqual(trustLinesFor('203.0.113.9', null, ''), []);
+});
+
+test('доверие: откат убирает только дописанные строки (по одной на каждую)', () => {
+  const { withoutTrustLines } = require('../src/core/host-trust');
+  const a = '203.0.113.9 ssh-ed25519 AAAA';
+  const b = '203.0.113.9 ecdsa-sha2-nistp256 BBBB';
+  const other = '198.51.100.1 ssh-ed25519 CCCC';
+  // Строка a встречалась и раньше (дубль от пользователя): убираем ровно один экземпляр.
+  const text = `${other}\r\n${a}\n${a}\n${b}\n`;
+  assert.strictEqual(withoutTrustLines(text, [a, b]), `${other}\r\n${a}\n`);
+  assert.strictEqual(withoutTrustLines(text, []), text);
+  assert.strictEqual(withoutTrustLines('', [a]), '');
+});
+
+test('смена IP: какие правила на выходе убирать при «Удалить настройки»', () => {
+  const { exitRuleHostsOnRemove } = require('../src/core/app-config');
+  const exit = { id: 'out', name: 'Выход', host: '198.51.100.5' };
+  const moving = { id: 'in', name: 'Вход', host: '203.0.113.11', exitHost: exit.host, managed: true, bindSource: true, ipMove: { oldHost: '203.0.113.10', at: 1, sni: 's' } };
+  const cfg = (...s) => ({ servers: [exit, ...s] });
+  // переходный режим: оба адреса
+  assert.deepStrictEqual(exitRuleHostsOnRemove(cfg(moving), moving), ['203.0.113.11', '203.0.113.10']);
+  // переезд завершён (ipMove нет, bindSource остался): правило текущего адреса тоже наше
+  const { ipMove, ...finished } = moving;
+  void ipMove;
+  assert.deepStrictEqual(exitRuleHostsOnRemove(cfg(finished), finished), ['203.0.113.11']);
+  // старый адрес теперь у другого сервера — его правило не трогаем
+  const other = { id: 'z', name: 'Z', host: '203.0.113.10', exitHost: exit.host };
+  assert.deepStrictEqual(exitRuleHostsOnRemove(cfg(moving, other), moving), ['203.0.113.11']);
+  // обычный вход программы (например, из мастера замены): его правило на выходе не в манифесте выхода,
+  // поэтому тоже убираем — иначе выход останется открыт адресу, который уже не наш вход
+  const plain = { id: 'p', name: 'P', host: '203.0.113.30', exitHost: exit.host, managed: true };
+  assert.deepStrictEqual(exitRuleHostsOnRemove(cfg(plain), plain), ['203.0.113.30']);
+  // ручной сервер (не настраивался программой) — ничего
+  assert.deepStrictEqual(exitRuleHostsOnRemove(cfg({ ...moving, managed: false }), { ...moving, managed: false }), []);
+  // выход — ничего
+  assert.deepStrictEqual(exitRuleHostsOnRemove(cfg(), exit), []);
+});
+
+test('смена IP: заменить вход в переходном режиме нельзя', () => {
+  const { markReplaced } = require('../src/core/app-config');
+  const config = { servers: [
+    { id: 'out', name: 'Выход', host: '198.51.100.5' },
+    { id: 'in', name: 'Вход', host: '203.0.113.11', exitHost: '198.51.100.5', ipMove: { oldHost: '203.0.113.10', at: 1, sni: 's' } },
+  ] };
+  assert.throws(() => markReplaced(config, 'in', { id: 'n', name: 'Новый', host: '203.0.113.40', exitHost: '198.51.100.5' }), /203\.0\.113\.10/);
+  const { ipMove, ...plain } = config.servers[1];
+  void ipMove;
+  const ok = markReplaced({ servers: [config.servers[0], plain] }, 'in', { id: 'n', name: 'Новый', host: '203.0.113.40', exitHost: '198.51.100.5' });
+  assert.strictEqual(ok.servers.find((s) => s.id === 'in').replacedBy, 'n');
 });

@@ -41,6 +41,9 @@ function markReplaced(config, oldId, newRecord) {
   if (!old) throw new Error(i18n.t('main.unknownServer'));
   if (!old.exitHost) throw new Error(i18n.t('cfg.notEntry', { name: old.name }));
   if (old.replacedBy) throw new Error(i18n.t('cfg.alreadyReplaced', { name: old.name }));
+  // В переходном режиме смены IP у входа два адреса и два правила на выходе: замена (и потом
+  // «Закрыть доступ на выходе») знает только про host — сначала надо завершить переезд.
+  if (old.ipMove) throw new Error(i18n.t('cfg.replaceFinishMoveFirst', { old: old.ipMove.oldHost }));
   const added = addServers(config, [newRecord]); // отказывает, если такой сервер уже есть
   return { ...added, servers: added.servers.map((s) => (s.id === oldId ? { ...s, replacedBy: newRecord.id } : s)) };
 }
@@ -99,7 +102,72 @@ function exitAccessDeleteCommand(host, port) {
   return `ufw delete allow from ${host} to any port ${port} proto tcp`;
 }
 
+// Смена IP входа (переходный режим): старый IP остаётся рабочим, пока человек не нажмёт «Завершить переезд».
+// Проверка до запуска мастера: нужен вход (не выход, не заменённый), корректный новый IPv4,
+// не занятый другим сервером. В переходном режиме можно только вернуться на старый IP (back: true).
+function canChangeIp(config, id, newHost) {
+  const s = config.servers.find((x) => x.id === id);
+  if (!s) throw new Error(i18n.t('main.unknownServer'));
+  if (!s.exitHost) throw new Error(i18n.t('cfg.notEntry', { name: s.name }));
+  if (s.replacedBy) throw new Error(i18n.t('cfg.alreadyReplaced', { name: s.name }));
+  if (!isIpv4(newHost)) throw new Error(i18n.t('cfg.badIpv4', { host: newHost }));
+  if (newHost === s.host) throw new Error(i18n.t('cfg.sameIp'));
+  if (config.servers.some((x) => x.id !== id && x.host === newHost)) {
+    throw new Error(i18n.t('cfg.ipTaken', { host: newHost }));
+  }
+  const oldHost = s.ipMove?.oldHost;
+  if (oldHost && newHost !== oldHost) throw new Error(i18n.t('cfg.finishMoveFirst', { old: oldHost }));
+  return { back: Boolean(oldHost) && oldHost === newHost };
+}
+
+// Запись успешного переезда: host = новый адрес, проверка связи с выходом идёт с него (bindSource).
+// Возврат на старый IP закрывает переходный режим, иначе запоминаем старый адрес.
+function applyIpMove(config, id, { newHost, sni, at }) {
+  const { back } = canChangeIp(config, id, newHost);
+  return {
+    ...config,
+    servers: config.servers.map((s) => {
+      if (s.id !== id) return s;
+      const { ipMove, ...rest } = s;
+      const moved = { ...rest, host: newHost, bindSource: true };
+      return back ? moved : { ...moved, ipMove: { oldHost: ipMove?.oldHost || s.host, at, sni } };
+    }),
+  };
+}
+
+// «Завершить переезд»: убираем ipMove (сам старый IP закрывается отдельным шагом).
+function finishIpMove(config, id) {
+  const s = config.servers.find((x) => x.id === id);
+  if (!s) throw new Error(i18n.t('main.unknownServer'));
+  if (!s.ipMove) throw new Error(i18n.t('cfg.noIpMove'));
+  return {
+    ...config,
+    servers: config.servers.map((x) => {
+      if (x.id !== id) return x;
+      const { ipMove, ...rest } = x;
+      void ipMove;
+      return rest;
+    }),
+  };
+}
+
+// Какие правила на выходе убрать при «Удалить настройки» входа, который переезжал (смена IP).
+// Правила для адресов после переезда ставил мастер смены IP, в манифест выхода они не попали,
+// поэтому remove.py их не уберёт. bindSource остаётся и после «Завершить переезд» — по нему
+// узнаём, что правило текущего адреса тоже наше. Старый адрес — пока идёт переезд.
+// Адреса, которые есть у другого сервера программы, не трогаем. Ручной сервер — ничего:
+// его Xray остаётся, и доступ на выходе ему по-прежнему нужен.
+function exitRuleHostsOnRemove(config, server) {
+  // Любой вход, настроенный программой: правило для него на выходе ставили мастера (замена, смена IP),
+  // и в манифесте выхода его может не быть. Ручные серверы и выходы не трогаем.
+  if (!server?.managed || !server.exitHost) return [];
+  const hosts = [server.host, server.ipMove?.oldHost].filter(Boolean);
+  return [...new Set(hosts)].filter((h) => !config.servers.some((s) => s.id !== server.id && s.host === h));
+}
+
 module.exports = {
+  exitRuleHostsOnRemove,
   loadServers, saveServers, addServers, removeServer, markReplaced, activeEntryForExit, exitAccessDeleteCommand,
   clearReplacedBy, undoReplace, canCloseExitAccess,
+  canChangeIp, applyIpMove, finishIpMove,
 };

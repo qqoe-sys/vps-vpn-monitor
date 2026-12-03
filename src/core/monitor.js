@@ -124,6 +124,8 @@ class ServerMonitor {
       managed: Boolean(this.server.managed),
       noAccess: Boolean(this.server.noAccess),
       replacedBy: this.server.replacedBy ?? null, // вход заменён другим (мастер замены входа)
+      ipMove: this.server.ipMove ?? null, // незавершённый переезд на новый IP: { oldHost, at, sni }
+      bindSource: Boolean(this.server.bindSource), // Xray выходит с адреса host (после смены IP)
       modes: this.server.modes ?? [],
       limit,
       ...this.state,

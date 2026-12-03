@@ -26,6 +26,7 @@ class ApplySafety(unittest.TestCase):
         self.fail_stop = False
         self.bad_config = False
         self.pending = False
+        self.stopped = False  # systemctl stop таймера прошёл
         self.owner_changes = []
         self.active = True
         self.uid, self.gid = os.stat(self.path).st_uid, os.stat(self.path).st_gid
@@ -47,12 +48,17 @@ class ApplySafety(unittest.TestCase):
     def run_command(self, *cmd, **kwargs):
         self.commands.append(cmd)
         rc = 1 if (self.fail_timer and cmd[0] == 'systemd-run') else 0
-        if cmd[:2] == ('systemctl', 'stop') and self.fail_stop:
-            rc = 1
-        # No existing transaction; a newly armed timer is active.
+        if cmd[:2] == ('systemctl', 'stop'):
+            if self.fail_stop:
+                rc = 1
+            else:
+                self.stopped = True
+        if cmd[0] == 'systemd-run':
+            self.stopped = False  # новый таймер взведён
+        # No existing transaction; a newly armed timer is active until stopped.
         if cmd[:2] == ('systemctl', 'is-active'):
-            active = self.pending or (any(c[0] == 'systemd-run' for c in self.commands) and not self.fail_timer)
-            rc = 0 if active else 3
+            armed = self.pending or (any(c[0] == 'systemd-run' for c in self.commands) and not self.fail_timer)
+            rc = 0 if armed and not self.stopped else 3
         if cmd[0] == 'runuser' and self.bad_config:
             rc = 1
         if cmd[:2] == ('systemctl', 'show'):
@@ -93,12 +99,17 @@ class ApplySafety(unittest.TestCase):
         self.assertIn((self.path, self.uid, self.gid), self.owner_changes)
 
     def test_confirm_reports_stop_failure(self):
+        # Таймер взведён и после stop всё ещё активен — это ошибка.
+        self.pending = True
         self.fail_stop = True
-        try:
-            result = tune.confirm({})
-            self.assertFalse(result['ok'])
-        except RuntimeError:
-            pass
+        with self.assertRaises(RuntimeError) as e:
+            tune.confirm({})
+        self.assertIn('guard_stop_failed', str(e.exception))
+
+    def test_confirm_without_timer_is_ok(self):
+        # Таймера нет (apply ничего не менял): stop отвечает ошибкой, но снимать нечего.
+        self.fail_stop = True
+        self.assertTrue(tune.confirm({})['ok'])
 
     def test_missing_backup_does_not_disarm_timer(self):
         result = tune.rollback({})

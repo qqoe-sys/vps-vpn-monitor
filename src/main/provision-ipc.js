@@ -10,8 +10,12 @@ const { utils } = require('ssh2');
 const { connect } = require('./ssh-transport');
 const { runSteps } = require('../core/provision/runner');
 const { runDetached } = require('../core/provision/remote-run');
-const { buildSteps, closeAll, py, b64 } = require('../core/provision/steps');
-const { validatePlan, serverIdFor } = require('../core/provision/validate');
+const P = require('../core/provision/steps');
+const { buildSteps, closeAll, py, b64 } = P;
+const { validatePlan, serverIdFor, isIpv4 } = require('../core/provision/validate');
+const { buildChangeIpSteps, tune, must } = require('../core/change-ip/steps');
+const { deleteExitRule } = require('../core/exit-access');
+const { trustLinesFor, withoutTrustLines } = require('../core/host-trust');
 const { buildReplaceSteps, makeReplacePlan } = require('../core/replace/steps');
 const { pickClients } = require('../core/replace/source');
 const { loadInventoryCache } = require('../core/subs-publish');
@@ -20,6 +24,7 @@ const { assertCanDropAppKey } = require('../core/server-actions');
 const { readKeys, linksFor } = require('../core/xray-keys');
 const {
   addServers, removeServer, markReplaced, exitAccessDeleteCommand, clearReplacedBy, undoReplace, canCloseExitAccess,
+  canChangeIp, applyIpMove, finishIpMove, exitRuleHostsOnRemove,
 } = require('../core/app-config');
 
 const REMOVE_SCRIPT = path.join(__dirname, '../../server/provision/remove.py');
@@ -35,6 +40,8 @@ async function runRemove(connectFn, server, flags) {
 function registerProvisionIpc(app) {
   const { send, win, getConfig, setConfig, addMonitor, dropMonitor, userData, withQr, withInventory, confirmChange, subs } = app;
   const cacheFile = path.join(userData, 'inventory-cache.json');
+  // Файл доверия ключам серверов программы — тот же, что main.js передаёт в configureTrust.
+  const trustFile = path.join(userData, 'known_hosts');
   let running = false;
   let pendingSni = null;
 
@@ -225,6 +232,25 @@ function registerProvisionIpc(app) {
     if (!canceled && filePath) fs.writeFileSync(filePath, out, { mode: 0o600 });
   }
 
+  // Удалить на выходе правила входа программы (мастер замены, смена IP): какие адреса — решает
+  // exitRuleHostsOnRemove. Вход уже очищен, поэтому сбой здесь не ошибка удаления:
+  // возвращаем текст для человека, иначе null.
+  async function dropMoveExitRules(server, hosts) {
+    const exit = getConfig().servers.find((s) => s.host === server.exitHost && !s.exitHost);
+    const x = { transport: null };
+    try {
+      if (!exit?.keyPath) throw new Error(i18n.t('ipc.exitNoAccess'));
+      x.transport = await keyAuth(exit);
+      const port = await exitLinkPort(x.transport, server.host);
+      for (const h of hosts) await deleteExitRule(P.sh, x, h, port);
+      return null;
+    } catch (err) {
+      return i18n.t('ipc.removeExitFailed', { hosts: hosts.join(', '), err: err.message });
+    } finally {
+      x.transport?.close();
+    }
+  }
+
   ipcMain.handle('server:remove-settings', async (_e, id, typedName, wantBackup) => {
     assertIdle();
     const server = findServer(id);
@@ -245,11 +271,16 @@ function registerProvisionIpc(app) {
       }
     }
     await runRemove(keyAuth, server, server.managed ? '--drop-app-key' : '');
+    // Вход переезжал (смена IP, в том числе уже завершённая): правила на выходе для адресов после
+    // переезда поставил мастер смены IP, в манифест выхода они не попали — убираем их сами.
+    // Адреса выбираем до dropFromConfig: потом записи сервера уже не будет.
+    const exitHosts = exitRuleHostsOnRemove(getConfig(), server);
+    const exitNote = exitHosts.length ? await dropMoveExitRules(server, exitHosts) : null;
     if (server.managed) {
       dropMonitor(id);
       dropFromConfig(id);
     }
-    return { removed: true, managed: Boolean(server.managed) };
+    return { removed: true, managed: Boolean(server.managed), ...(exitNote ? { exitNote } : {}) };
   });
 
   ipcMain.handle('server:remove-app-key', async (_e, id) => {
@@ -277,6 +308,13 @@ function registerProvisionIpc(app) {
     return { done: true };
   });
 
+  // Порт звена читаем с выхода (null, если не прочитался — проверка порта дальше даст понятную ошибку).
+  // Скрипт печатает и UUID звена, но из этой функции он не выходит.
+  async function exitLinkPort(transport, entryHost) {
+    const out = await py({ transport }, fs.readFileSync(EXIT_LINK_SCRIPT, 'utf8'), [b64(JSON.stringify({ entryHost }))], 60000);
+    try { return JSON.parse(out.trim().split('\n').pop()).port; } catch { return null; }
+  }
+
   // Заменённый вход больше не нужен выходу: убираем правило UFW, которое пускало его на звено.
   ipcMain.handle('server:close-exit-access', async (_e, id) => {
     const old = findServer(id);
@@ -294,10 +332,7 @@ function registerProvisionIpc(app) {
     ))) return { cancelled: true };
     const transport = await keyAuth(exit);
     try {
-      // Порт звена читаем с выхода. Скрипт печатает и UUID звена, но из этой функции он не выходит.
-      const out = await py({ transport }, fs.readFileSync(EXIT_LINK_SCRIPT, 'utf8'), [b64(JSON.stringify({ entryHost: old.host }))], 60000);
-      let port = null;
-      try { port = JSON.parse(out.trim().split('\n').pop()).port; } catch { /* ниже — понятная ошибка про порт */ }
+      const port = await exitLinkPort(transport, old.host);
       const command = exitAccessDeleteCommand(old.host, port);
       // Так правило выглядит в `ufw show added`: удаляем, только если оно есть.
       const rule = command.replace(/^ufw delete /, 'ufw ');
@@ -335,6 +370,191 @@ function registerProvisionIpc(app) {
       }
     }
     return { done: true, subs: subsResult };
+  });
+
+  // ---------- Смена IP входа ----------
+
+  // Адреса для мастера «Сменить IP входа». Только чтение, но не во время другого мастера:
+  // тот держит записи серверов и может как раз менять этот вход.
+  ipcMain.handle('server:local-ips', async (_e, id) => {
+    assertIdle();
+    const server = findServer(id);
+    if (!server.exitHost) throw new Error(i18n.t('cfg.notEntry', { name: server.name }));
+    // В переходном режиме переехать можно только обратно: на сервер не ходим.
+    if (server.ipMove) return { addrs: [server.ipMove.oldHost], back: server.ipMove.oldHost };
+    const entry = { transport: await keyAuth(server) };
+    try {
+      const what = i18n.t('step.sourceCheck');
+      const res = must(await tune(entry, { action: 'addrs' }, what), what);
+      // Служебные адреса (127/8, частные, link-local) скрипт уже убрал; убираем текущий адрес.
+      const addrs = (Array.isArray(res.addrs) ? res.addrs : []).filter((a) => isIpv4(a) && a !== server.host);
+      return { addrs, back: null };
+    } finally {
+      entry.transport.close();
+    }
+  });
+
+  // Для шага new-host-login мастера смены IP: дописать доверие ключам хоста для нового адреса.
+  // Возвращает ровно добавленные строки — откат уберёт только их.
+  function trustHost(newHost, hostKeys) {
+    const existing = fs.existsSync(trustFile) ? fs.readFileSync(trustFile, 'utf8') : '';
+    const lines = trustLinesFor(newHost, hostKeys, existing);
+    if (lines.length) {
+      fs.mkdirSync(path.dirname(trustFile), { recursive: true });
+      // Если файл не заканчивается переводом строки, первая наша строка склеилась бы с последней.
+      const lead = existing && !existing.endsWith('\n') ? '\n' : '';
+      fs.appendFileSync(trustFile, `${lead}${lines.join('\n')}\n`);
+    }
+    return lines;
+  }
+
+  function untrustHost(lines) {
+    if (!lines?.length || !fs.existsSync(trustFile)) return;
+    fs.writeFileSync(trustFile, withoutTrustLines(fs.readFileSync(trustFile, 'utf8'), lines));
+  }
+
+  // Проверочный вход по новому адресу БЕЗ вопроса о ключе: если ключ не совпал, connect откажет
+  // (onHostKey не передаём).
+  async function testLogin(host, keyPath) {
+    const transport = await connect({ host, user: 'root', keyPath });
+    try {
+      await transport.exec('true', 15000);
+    } finally {
+      transport.close();
+    }
+  }
+
+  // Мастер «Сменить IP входа»: сервер тот же, Xray выходит с нового адреса, SNI — по соседям нового адреса.
+  ipcMain.handle('provision:change-ip', async (_e, id, newHost) => {
+    if (running) throw new Error(i18n.t('ipc.running'));
+    const server = findServer(id);
+    const { back } = canChangeIp(getConfig(), id, newHost); // отказы — до первого шага
+    const exit = getConfig().servers.find((s) => s.host === server.exitHost && !s.exitHost);
+    if (!exit) throw new Error(i18n.t('ipc.exitNotFound', { host: server.exitHost }));
+    if (!exit.keyPath) throw new Error(i18n.t('ipc.exitNoAccess'));
+
+    running = true;
+    try {
+      // Пароля нет: всё по ключу программы, вычищать из сообщений нечего.
+      const ctx = { ...makeCtx([]), trustHost, untrustHost, testLogin };
+      // Доверие и проверочный вход по новому адресу — шаг мастера (new-host-login), до точки невозврата.
+      const result = await runSteps(buildChangeIpSteps({ server, exit, newHost, back }), ctx, progress);
+      if (!result.ok) return result;
+      const { sni } = ctx.result;
+      // На сервере переезд уже сделан. Если запись в программе не удалась — она продолжает работать
+      // со старым адресом (он остаётся на сервере), а повтор мастера найдёт настройки на месте.
+      let next;
+      try {
+        // Заново от текущего конфига: пока шёл мастер, он мог измениться (например, другой сервер занял адрес).
+        next = applyIpMove(getConfig(), id, { newHost, sni, at: new Date().toISOString() });
+      } catch (err) {
+        return { ok: false, error: i18n.t('ipc.configNotUpdated', { ip: newHost, err: err.message }) };
+      }
+      setConfig(next);
+      // Монитор держит старый адрес: перезапускаем с новой записью.
+      dropMonitor(id);
+      addMonitor(findServer(id));
+      // В ссылках подписки адрес и SNI новые: перепубликуем, если подписка ведёт на этот вход.
+      // Отказ или сбой публикации переезд не отменяет.
+      let subsResult = null;
+      if (subs.currentEntry() === id) {
+        try {
+          subsResult = await subs.republish();
+        } catch (err) {
+          subsResult = { published: false, error: true, message: i18n.t('ipc.subsNotRepublished', { err: err.message }) };
+        }
+      }
+      return { ok: true, subs: subsResult };
+    } finally {
+      running = false;
+    }
+  });
+
+  // «Завершить переезд»: старое имя SNI убираем (клиенты на старых ключах перестанут подключаться),
+  // на выходе закрываем доступ старому адресу. Сам адрес с интерфейса сервера убирает только хостер.
+  ipcMain.handle('server:finish-ip-move', async (_e, id) => {
+    if (running) throw new Error(i18n.t('ipc.running'));
+    const server = findServer(id);
+    if (!server.ipMove) throw new Error(i18n.t('cfg.noIpMove'));
+    const oldHost = server.ipMove.oldHost;
+    // Правило на выходе для старого адреса не трогаем, если этот адрес теперь у другого сервера программы.
+    const sharedOld = getConfig().servers.some((s) => s.id !== id && s.host === oldHost);
+    const exit = getConfig().servers.find((s) => s.host === server.exitHost && !s.exitHost);
+    if (!sharedOld && !exit?.keyPath) throw new Error(i18n.t('ipc.exitNoAccess'));
+
+    running = true;
+    try {
+      const entry = { transport: await keyAuth(server) };
+      let port;
+      try {
+        const what = i18n.t('step.finish');
+        // Сколько клиентов сейчас на старом адресе — человек должен увидеть это до подтверждения.
+        const { count } = must(await tune(entry, { action: 'conns', ip: oldHost }, what), what);
+        // Порт звена (для правила на выходе) — из outbound входа, который смотрит на выход.
+        const p = must(await tune(entry, { action: 'plan', role: 'entry', exitIp: server.exitHost }, what), what);
+        const link = p.now?.link;
+        if (typeof link === 'string') throw new Error(link); // код ошибки скрипта
+        if (!Number.isInteger(link?.port)) throw new Error(i18n.t('repl.linkRead'));
+        port = link.port;
+        const exitNote = sharedOld ? '' : ` ${i18n.t('ipc.finishMoveExit', { old: oldHost })}`;
+        const detail = `${i18n.t('ipc.finishMoveDetail', { old: oldHost, n: Number(count) || 0 })}${exitNote}`;
+        if (!(await confirmChange(i18n.t('ipc.finishMoveQ', { name: server.name }), detail, i18n.t('ipc.changeIpTitle')))) {
+          return { cancelled: true };
+        }
+        // Те же защиты, что у мастера: бэкап, xray -test, мёртвая рука, проверка стабильности.
+        const res = must(await tune(entry, { action: 'apply', role: 'entry', exitIp: server.exitHost, dropOld: true }, what), what);
+        if (Array.isArray(res.changes) && res.changes.length) {
+          // Путь через выход должен работать и с одним именем; иначе возвращаем бэкап этого запуска.
+          // Проверка не прошла (или не ответила): возвращаем бэкап этого запуска и сообщаем причину.
+          // Если и откат не вышел — говорим обе причины: конфиг вернёт мёртвая рука в течение 10 минут.
+          const failWith = async (err) => {
+            try {
+              must(await tune(entry, { action: 'rollback' }, what), what);
+            } catch (rb) {
+              return new Error(i18n.t('ipc.finishRollbackFailed', { err, rb: rb.message }));
+            }
+            return new Error(i18n.t('ipc.finishProbeFailed', { err }));
+          };
+          let pr;
+          try {
+            pr = await tune(entry, { action: 'probe', role: 'entry', exitIp: server.exitHost, sourceIp: server.host }, what);
+          } catch (err) {
+            throw await failWith(err.message); // связь, тайм-аут
+          }
+          if (!pr?.ok) {
+            const failed = (pr?.probes || []).filter((x) => !x.ok).map((x) => `${x.inbound}/${x.sni} (http ${x.http || '-'})`);
+            throw await failWith(failed.join(', ') || pr?.error || i18n.t('repl.noChecks'));
+          }
+          must(await tune(entry, { action: 'confirm' }, what), what);
+        }
+        // Изменений нет — имя уже одно (например, повтор после сбоя на выходе): сразу к выходу.
+      } finally {
+        entry.transport.close();
+      }
+
+      let message;
+      if (sharedOld) {
+        message = i18n.t('ipc.finishRuleKept', { old: oldHost });
+      } else {
+        // Xray уже изменён. Если выход не ответил — ipMove не снимаем: повтор кнопки дойдёт до конца.
+        const x = { transport: null };
+        try {
+          x.transport = await keyAuth(exit);
+          const state = await deleteExitRule(P.sh, x, oldHost, port);
+          message = i18n.t(state === 'removed' ? 'ipc.finishRuleRemoved' : 'ipc.finishRuleAbsent', { old: oldHost });
+        } catch (err) {
+          throw new Error(i18n.t('ipc.finishExitFailed', { old: oldHost, err: err.message }));
+        } finally {
+          x.transport?.close();
+        }
+      }
+      setConfig(finishIpMove(getConfig(), id));
+      dropMonitor(id);
+      addMonitor(findServer(id));
+      return { done: true, message: `${i18n.t('ipc.finishMoveDone')} ${message}` };
+    } finally {
+      running = false;
+    }
   });
 
   ipcMain.handle('server:reconnect', async (_e, id, password) => {

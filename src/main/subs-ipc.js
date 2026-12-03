@@ -173,6 +173,10 @@ function registerSubsIpc({ getConfig, connect, withInventory, confirmChange, wit
     currentEntry: () => load().cascade.entry,
     // Для «Закрыть доступ на выходе»: куда ведут подписки и есть ли неопубликованные изменения.
     state: () => ({ entry: load().cascade.entry, pending: Boolean(load().pending), inUse: Boolean(load().site.domain) }),
+    // После смены IP входа: вход тот же, но адрес и SNI в ссылках новые — сайт надо перепубликовать.
+    // Через changeAndPublish: флаг «сайт устарел» ставится до вопроса, поэтому отказ или сбой
+    // публикации не теряются — сайт можно опубликовать позже кнопкой в «Подписках».
+    republish: () => exclusive(() => changeAndPublish(load())),
     // Сохраняем новый вход (выход и сайт прежние), затем обычная публикация с окном подтверждения.
     // Отказ или сбой публикации не отменяет сохранения: сайт можно опубликовать позже.
     switchEntry: (newId) => exclusive(async () => {

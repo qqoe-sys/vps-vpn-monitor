@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # Настройка каскада: Vision на звене вход -> выход и смена SNI (маскировки) входа.
 # Запускается программой по SSH (проверка пути probe в мастере замены входа). Аргумент — base64 от JSON-запроса:
-#   {"action": "plan|apply|probe|confirm|rollback", "role": "entry|exit",
-#    "exitIp": "198.51.100.20", "sni": "mask.example.net", "dropOld": false}
+#   {"action": "plan|apply|probe|confirm|rollback|addrs|precheck-source|conns", "role": "entry|exit",
+#    "exitIp": "198.51.100.20", "sni": "mask.example.net", "dropOld": false,
+#    "sourceIp": "203.0.113.7"}   # sourceIp — исходящий адрес входа (sendThrough)
 # Безопасность изменений:
 #   * перед правкой — бэкап конфига и `xray run -test`;
 #   * если Xray после перезапуска не поднялся — сразу возврат бэкапа;
@@ -11,6 +12,7 @@
 
 import base64
 import copy
+import ipaddress
 import json
 import os
 import re
@@ -103,6 +105,149 @@ def drop_old_sni(cfg):
             r['serverNames'] = r['serverNames'][:1]
     return cfg, changes
 
+# Приватные и служебные сети: адреса из них не считаются «публичными».
+PRIVATE_NETS = [ipaddress.ip_network(n) for n in (
+    '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10')]
+# Протоколы и теги, которым исходящий адрес не нужен (нет сетевого соединения / служебный API).
+NO_SOURCE_PROTOCOLS = ('blackhole', 'dns', 'loopback')
+NO_SOURCE_TAGS = ('api',)
+
+
+def check_ip(ip):
+    # IPv4Address(123) тоже «валиден» (целое число), поэтому требуем именно строку.
+    try:
+        if not isinstance(ip, str):
+            raise ValueError
+        ipaddress.IPv4Address(ip)
+    except ValueError:
+        raise ValueError('@E:bad_ip|%s' % ip)
+
+
+def check_port(port):
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError('@E:bad_port|%s' % port)
+
+
+def public_ipv4(addrs):
+    """Оставляет только публичные IPv4 (без loopback, частных, link-local и CGNAT)."""
+    out = []
+    for a in addrs:
+        try:
+            ip = ipaddress.IPv4Address(a)
+        except ValueError:
+            continue
+        if not any(ip in n for n in PRIVATE_NETS):
+            out.append(a)
+    return out
+
+
+def set_source(cfg, ip):
+    """Исходящий адрес входа: sendThrough у всех outbound, кроме blackhole/dns/loopback и api."""
+    check_ip(ip)
+    cfg = copy.deepcopy(cfg)
+    changes = []
+    for o in cfg.get('outbounds', []):
+        if o.get('protocol') in NO_SOURCE_PROTOCOLS or o.get('tag') in NO_SOURCE_TAGS:
+            continue
+        if o.get('sendThrough') != ip:
+            o['sendThrough'] = ip
+            changes.append('%s: sendThrough -> %s' % (o.get('tag'), ip))
+    return cfg, changes
+
+
+def entry_changes(cfg, exit_ip, sni, source_ip):
+    """Правки входа: tune_entry (если задан sni) + set_source (если задан source_ip)."""
+    changes = []
+    if sni:
+        cfg, c = tune_entry(cfg, exit_ip, sni)
+        changes += c
+    if source_ip:
+        cfg, c = set_source(cfg, source_ip)
+        changes += c
+    return cfg, changes
+
+
+def split_addr(token):
+    """'ip:port' / '[::ffff:ip]:port' -> (ip, port). Go слушает dual-stack, и ss показывает IPv4 как mapped."""
+    host, _, port = token.rpartition(':')
+    host = host.strip('[]')
+    if host.lower().startswith('::ffff:'):
+        host = host[7:]
+    return host, int(port) if port.isdigit() else None
+
+
+def ss_conns(text):
+    """Разбор `ss -Htn`: список ((локальный ip, порт), (удалённый ip, порт)).
+    Колонки: [State] Recv-Q Send-Q Local Peer; с фильтром state колонки State может не быть."""
+    out = []
+    for line in text.splitlines():
+        f = line.split()
+        if f and not f[0].isdigit():
+            f = f[1:]  # отбрасываем State (ESTAB)
+        if len(f) >= 4:
+            out.append((split_addr(f[2]), split_addr(f[3])))
+    return out
+
+
+def ss_pairs(text):
+    """Только локальные (ip, порт)."""
+    return [local for local, _ in ss_conns(text)]
+
+
+def from_source(ss_text, source_ip):
+    """Есть ли среди соединений хоть одно с локального адреса source_ip."""
+    return any(ip == source_ip for ip, _ in ss_pairs(ss_text))
+
+
+def new_from_source(before_text, during_text, source_ip):
+    """Среди соединений, появившихся МЕЖДУ снимками (то есть своих), есть ли с локального source_ip.
+    Чужие уже открытые соединения звена в проверку не попадают."""
+    before = set(ss_conns(before_text))
+    new = [c for c in ss_conns(during_text) if c not in before]
+    return any(local[0] == source_ip for local, _ in new)
+
+
+def socks_reply_ok(reply):
+    """Ответ socks5 на CONNECT (IPv4): 10 байт, версия 5 и код 0 (успех). Иначе соединения нет."""
+    return len(reply) >= 10 and reply[0] == 5 and reply[1] == 0
+
+
+def recv_upto(sock, n):
+    """Читает до n байт (recv может вернуть меньше); короче n — значит, сокет закрылся."""
+    data = b''
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def socks_hold(port, host, target_port):
+    """Открывает соединение через временный socks5-клиент к публичному host:port (сырой CONNECT, без данных).
+    Возвращает сокет — пока он открыт, звено вход->выход тоже открыто. None — соединение не установлено
+    (ошибка сети или socks5 ответил отказом): тогда о звене ничего не известно."""
+    sock = None
+    try:
+        sock = socket.create_connection(('127.0.0.1', port), timeout=5)
+        sock.sendall(b'\x05\x01\x00')
+        if recv_upto(sock, 2) != b'\x05\x00':
+            raise OSError('socks5 greeting')
+        sock.sendall(b'\x05\x01\x00\x01' + socket.inet_aton(host) + target_port.to_bytes(2, 'big'))
+        if not socks_reply_ok(recv_upto(sock, 10)):
+            raise OSError('socks5 connect')
+        return sock
+    except OSError:
+        if sock:
+            sock.close()
+        return None
+
+
+def count_conns(ss_text, ip, ports):
+    """Сколько соединений пришло на локальный ip и один из портов (клиентские входы)."""
+    return sum(1 for a, port in ss_pairs(ss_text) if a == ip and port in ports)
+
+
 
 def probe_client(cfg, tag, sni, public_key, port):
     """Временный клиент для проверки «вход -> выход -> интернет» прямо с входного сервера."""
@@ -144,7 +289,8 @@ def describe(cfg, exit_ip=None):
         try:
             o = link_outbound(cfg, exit_ip)
             info['link'] = {'tag': o.get('tag'), 'network': o['streamSettings'].get('network', 'tcp'),
-                            'flow': o['settings']['vnext'][0]['users'][0].get('flow') or ''}
+                            'flow': o['settings']['vnext'][0]['users'][0].get('flow') or '',
+                            'port': o['settings']['vnext'][0].get('port')}
         except ValueError as e:
             info['link'] = str(e)
     return info
@@ -226,11 +372,18 @@ def xray_active():
     return xray_stable()
 
 
+def deadman_stopped(is_active_rc):
+    """Мёртвая рука снята, если после stop `systemctl is-active` её не видит (rc != 0:
+    inactive или юнит вообще не загружен). Код самого stop не важен: для незагруженного
+    юнита он ненулевой, хотя таймера и так нет."""
+    return is_active_rc != 0
+
+
 def stop_deadman():
-    stopped = run('systemctl', 'stop', TIMER + '.timer')
-    if stopped.returncode != 0:
-        raise RuntimeError('@E:guard_stop_failed')
+    run('systemctl', 'stop', TIMER + '.timer')
     run('systemctl', 'reset-failed', TIMER + '.service', TIMER + '.timer')
+    if not deadman_stopped(run('systemctl', 'is-active', '--quiet', TIMER + '.timer').returncode):
+        raise RuntimeError('@E:guard_stop_failed')
 
 
 def preserve_owner(source, destination):
@@ -256,6 +409,51 @@ def validate_service_config(path):
     if test.returncode:
         raise RuntimeError('@E:config_test_as_user|%s|%s' % (user, path))
 
+def local_addrs():
+    """Публичные IPv4 на интерфейсах сервера (из `ip -4 -o addr show`)."""
+    out = run('ip', '-4', '-o', 'addr', 'show').stdout
+    return public_ipv4(re.findall(r'inet (\d+\.\d+\.\d+\.\d+)/', out))
+
+
+def addrs(_req):
+    return {'ok': True, 'addrs': local_addrs()}
+
+
+def precheck_source(req):
+    """Можно ли выходить с адреса sourceIp: до выхода (TCP на звено) и в интернет."""
+    ip = req['sourceIp']
+    check_ip(ip)
+    check_ip(req['exitIp'])
+    check_port(req['linkPort'])
+    if ip not in local_addrs():
+        raise ValueError('@E:source_not_local|%s' % ip)
+    exit_ok = False
+    sock = socket.socket()
+    try:
+        sock.settimeout(8)
+        sock.bind((ip, 0))
+        sock.connect((req['exitIp'], req['linkPort']))
+        exit_ok = True
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    code = run('curl', '-s', '-m', '10', '--interface', ip, '-o', '/dev/null', '-w', '%{http_code}',
+               'https://www.gstatic.com/generate_204', timeout=15).stdout.strip()
+    internet = code == '204'
+    return {'ok': exit_ok and internet, 'exit': exit_ok, 'internet': internet}
+
+
+def conns(req):
+    """Установленные TCP на локальный ip и клиентские порты Reality-входов."""
+    check_ip(req['ip'])
+    with open(config_path(), encoding='utf-8') as f:
+        cfg = json.load(f)
+    ports = {ib['port'] for ib in reality_inbounds(cfg)}
+    text = run('ss', '-Htn', 'state', 'established').stdout
+    return {'ok': True, 'count': count_conns(text, req['ip'], ports)}
+
+
 
 def apply(req):
     path = config_path()
@@ -269,11 +467,19 @@ def apply(req):
     elif req.get('dropOld'):
         new, changes = drop_old_sni(cfg)
     else:
-        sni = req['sni']
-        check = sni_ok(sni)
-        if not (check['tls13'] and check['h2'] and check['x25519']):
-            return {'ok': False, 'error': '@E:sni_unsuitable|%s|%s' % (sni, check)}
-        new, changes = tune_entry(cfg, req['exitIp'], sni)
+        sni = req.get('sni')
+        source = req.get('sourceIp')
+        if sni:
+            check = sni_ok(sni)
+            if not (check['tls13'] and check['h2'] and check['x25519']):
+                return {'ok': False, 'error': '@E:sni_unsuitable|%s|%s' % (sni, check)}
+        if source:
+            # порт звена берём из конфига: тот же, что отдаёт describe как link.port
+            port = link_outbound(cfg, req['exitIp'])['settings']['vnext'][0]['port']
+            pre = precheck_source({'sourceIp': source, 'exitIp': req['exitIp'], 'linkPort': port})
+            if not pre['exit']:
+                return {'ok': False, 'error': '@E:source_no_exit|%s' % source}
+        new, changes = entry_changes(cfg, req['exitIp'], sni, source)
     if not changes:
         return {'ok': True, 'changes': [], 'note': '@E:already_configured'}
 
@@ -317,6 +523,10 @@ def apply(req):
 def probe(req):
     """Проверка с входа: каждый вход Reality × каждое имя SNI -> через выход в интернет."""
     path = config_path()
+    source = req.get('sourceIp')
+    if source:
+        check_ip(source)
+        check_ip(req['exitIp'])
     with open(path, encoding='utf-8') as f:
         cfg = json.load(f)
     results = []
@@ -331,18 +541,42 @@ def probe(req):
                 json.dump(client, f)
             os.umask(old)
             proc = subprocess.Popen(['xray', 'run', '-config', cpath], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            hold = None
+            from_src = True
+            hold_failed = False
             try:
                 time.sleep(2)
                 proxy = 'socks5h://127.0.0.1:%d' % PROBE_PORT
                 code = run('curl', '-s', '-m', '15', '-x', proxy, '-o', '/dev/null', '-w', '%{http_code}',
                            'https://www.gstatic.com/generate_204', timeout=20).stdout.strip()
+                if source:
+                    # Снимок звена до и во время держания соединения на публичный адрес через временный
+                    # клиент (1.1.1.1 идёт через звено; приватные/TEST-NET вход блокирует сам).
+                    # Своё соединение = появилось только во втором снимке.
+                    before = run('ss', '-Htn', 'state', 'established', 'dst', req['exitIp']).stdout
+                    hold = socks_hold(PROBE_PORT, '1.1.1.1', 443)
+                    if hold:
+                        time.sleep(1.5)
+                        during = run('ss', '-Htn', 'state', 'established', 'dst', req['exitIp']).stdout
+                        from_src = new_from_source(before, during, source)
+                    else:
+                        # Соединение через звено не открылось: адрес звена не проверить.
+                        from_src = False
+                        hold_failed = True
                 ip = run('curl', '-s', '-m', '15', '-x', proxy, 'https://api.ipify.org', timeout=20).stdout.strip()
             finally:
+                if hold:
+                    hold.close()
                 proc.kill()
                 proc.wait()
                 os.remove(cpath)
-            ok = code == '204' and ip == req['exitIp']
-            results.append({'inbound': ib.get('tag'), 'sni': sni, 'http': code, 'exitIp': ip, 'ok': ok})
+            ok = code == '204' and ip == req['exitIp'] and (from_src or not source)
+            res = {'inbound': ib.get('tag'), 'sni': sni, 'http': code, 'exitIp': ip, 'ok': ok}
+            if source:
+                res['fromSource'] = from_src
+                if hold_failed:
+                    res['holdFailed'] = True
+            results.append(res)
     return {'ok': all(x['ok'] for x in results) and bool(results), 'probes': results}
 
 
@@ -380,14 +614,16 @@ def plan(req):
         elif req.get('dropOld'):
             _, info['changes'] = drop_old_sni(cfg)
         else:
-            _, info['changes'] = tune_entry(cfg, req['exitIp'], req['sni'])
-            info['sniCheck'] = sni_ok(req['sni'])
+            _, info['changes'] = entry_changes(cfg, req['exitIp'], req.get('sni'), req.get('sourceIp'))
+            if req.get('sni'):
+                info['sniCheck'] = sni_ok(req['sni'])
     except (ValueError, RuntimeError) as e:
         info.update(ok=False, error=str(e))
     return info
 
 
-ACTIONS = {'plan': plan, 'apply': apply, 'probe': probe, 'confirm': confirm, 'rollback': rollback}
+ACTIONS = {'plan': plan, 'apply': apply, 'probe': probe, 'confirm': confirm, 'rollback': rollback,
+           'addrs': addrs, 'precheck-source': precheck_source, 'conns': conns}
 
 if __name__ == '__main__':
     try:

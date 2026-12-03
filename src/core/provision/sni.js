@@ -11,9 +11,10 @@ const MAX_RESULTS = 5;
 function rankSni(results) {
   return results
     .filter((r) => r.tls13 && r.h2 && r.x25519 && !r.redirect)
-    .sort((a, b) => a.ms - b.ms)
+    // Сначала настоящие соседи (A-запись в той же /24), внутри групп — по скорости.
+    .sort((a, b) => (b.sameNet ? 1 : 0) - (a.sameNet ? 1 : 0) || a.ms - b.ms)
     .slice(0, MAX_RESULTS)
-    .map(({ domain, ms }) => ({ domain, ms }));
+    .map(({ domain, ms, sameNet }) => ({ domain, ms, sameNet: !!sameNet }));
 }
 
 module.exports = { rankSni, DEFAULT_SNI_CANDIDATES };
